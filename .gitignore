@@ -1,0 +1,16 @@
+# Logs
+server/logs/
+*.log
+
+# Runtime stream chunks and manifests
+server/stream/*.m4s
+server/stream/*.mpd
+
+# PID files
+*.pid
+
+# Backup files
+*.bak
+
+# macOS
+.DS_Store

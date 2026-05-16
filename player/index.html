@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>CS 418 Project 3 — Low-Latency DASH Player</title>
+  <script src="https://cdn.dashjs.org/latest/dash.all.min.js"></script>
+  <style>
+    body  { font-family: ui-monospace, Menlo, monospace; background:#111; color:#eee; margin:0; padding:18px; }
+    h1    { font-size: 16px; margin: 0 0 12px; color: #6cf; }
+    .grid { display: grid; grid-template-columns: 1fr 360px; gap: 16px; align-items: start; }
+    video { width: 100%; max-width: 960px; background:#000; }
+    .col-side { display: flex; flex-direction: column; gap: 10px; }
+    .card { background:#1a1a1a; border:1px solid #333; padding:10px; border-radius:6px; }
+    .card h2 { margin: 0 0 6px; font-size: 12px; color:#aaa; text-transform: uppercase; letter-spacing: 1px; }
+    .big { font-size: 22px; color: #6cf; font-variant-numeric: tabular-nums; }
+    .row { display:flex; gap:8px; margin: 4px 0; align-items: center; }
+    .row label { font-size: 11px; color:#888; min-width: 110px; }
+    input[type=text] { background:#000; color:#eee; border:1px solid #444; padding:4px 6px; font-family: inherit; flex: 1; }
+    button { background:#246; color:#cef; border:1px solid #468; padding: 6px 10px; font-family: inherit; cursor:pointer; }
+    button:hover { background:#357; }
+    button:disabled { opacity:.4; cursor: not-allowed; }
+    table { width:100%; border-collapse: collapse; font-size: 11px; }
+    th, td { padding: 2px 4px; text-align: right; border-bottom: 1px solid #2a2a2a; }
+    th { color:#888; }
+    .ok { color:#9f6; } .warn { color:#fa3; } .err { color:#f66; }
+    pre { white-space: pre-wrap; word-break: break-all; font-size: 11px; max-height: 200px; overflow:auto; background:#0a0a0a; padding:6px; }
+    #snapshot { width: 100%; background:#000; image-rendering: pixelated; }
+  </style>
+</head>
+<body>
+
+<h1>CS 418 Project 3 — Low-Latency DASH Player <span id="scenario-tag"></span></h1>
+
+<div class="grid">
+  <div>
+    <div class="card">
+      <div class="row">
+        <label>MPD URL</label>
+        <input type="text" id="mpd-url" value="http://localhost:8080/stream/dash.mpd" />
+        <button id="btn-load">Load</button>
+        <button id="btn-stop">Stop</button>
+      </div>
+    </div>
+
+    <video id="video" controls autoplay muted playsinline></video>
+
+    <div class="card" style="margin-top:10px;">
+      <h2>Snapshot (use to read embedded OBS time precisely)</h2>
+      <canvas id="snapshot" width="960" height="540"></canvas>
+      <div class="row">
+        <button id="btn-snap">Snapshot now (S)</button>
+        <button id="btn-sample">Record latency sample (R)</button>
+        <span id="snap-meta"></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-side">
+    <div class="card">
+      <h2>System clock (browser)</h2>
+      <div class="big" id="sys-clock">--:--:--.---</div>
+      <div style="font-size:11px;color:#888;">Compare against the wallclock OBS overlays on the video.</div>
+    </div>
+
+    <div class="card">
+      <h2>dash.js live latency (auto)</h2>
+      <table>
+        <tr><th>Metric</th><th>Value</th></tr>
+        <tr><td>current latency (s)</td><td id="m-latency">—</td></tr>
+        <tr><td>liveDelay target (s)</td><td id="m-target">—</td></tr>
+        <tr><td>video.currentTime</td><td id="m-curtime">—</td></tr>
+        <tr><td>presentationTimeOffset</td><td id="m-pto">—</td></tr>
+        <tr><td>buffer length (s)</td><td id="m-buf">—</td></tr>
+        <tr><td>dropped frames</td><td id="m-drop">—</td></tr>
+        <tr><td>playback rate</td><td id="m-rate">—</td></tr>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>Manual sample log</h2>
+      <p style="font-size:11px;color:#aaa;margin:4px 0;">
+        Press <b>R</b> to record (sys_time, video_currentTime, dashjs latency, MPD wallclock).<br/>
+        Then read the OBS-overlaid time from a recent snapshot and enter it as <b>observed_video_time_ms</b>.
+      </p>
+      <table id="sample-table">
+        <thead><tr>
+          <th>#</th><th>sys_clock</th><th>dashjs lat</th><th>observed video time</th><th>lat (s)</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="row" style="margin-top:8px;">
+        <button id="btn-csv">Export CSV</button>
+        <button id="btn-clear">Clear</button>
+      </div>
+      <pre id="csv-out" style="display:none;"></pre>
+    </div>
+
+    <div class="card">
+      <h2>Status</h2>
+      <div id="status" class="warn">idle</div>
+      <pre id="log"></pre>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+const V       = document.getElementById('video');
+const URLIN   = document.getElementById('mpd-url');
+const STATUS  = document.getElementById('status');
+const LOG     = document.getElementById('log');
+const SYSCLK  = document.getElementById('sys-clock');
+const SNAP    = document.getElementById('snapshot');
+const SNAPCTX = SNAP.getContext('2d');
+const SNAPMETA = document.getElementById('snap-meta');
+const SAMPLEBODY = document.querySelector('#sample-table tbody');
+
+let player = null;
+let samples = [];
+
+function log(msg, cls='') {
+  const t = new Date().toISOString().slice(11, 23);
+  LOG.textContent = `[${t}] ${msg}\n` + LOG.textContent;
+  if (LOG.textContent.length > 4000) LOG.textContent = LOG.textContent.slice(0, 4000);
+  STATUS.textContent = msg;
+  STATUS.className = cls || STATUS.className;
+}
+
+// Tick system clock every 50ms.
+function tick() {
+  const d = new Date();
+  const hh = String(d.getHours()).padStart(2,'0');
+  const mm = String(d.getMinutes()).padStart(2,'0');
+  const ss = String(d.getSeconds()).padStart(2,'0');
+  const ms = String(d.getMilliseconds()).padStart(3,'0');
+  SYSCLK.textContent = `${hh}:${mm}:${ss}.${ms}`;
+  requestAnimationFrame(tick);
+}
+tick();
+
+document.getElementById('btn-load').onclick = loadMPD;
+document.getElementById('btn-stop').onclick = stopMPD;
+document.getElementById('btn-snap').onclick = takeSnapshot;
+document.getElementById('btn-sample').onclick = recordSample;
+document.getElementById('btn-csv').onclick = exportCSV;
+document.getElementById('btn-clear').onclick = () => { samples = []; redrawSamples(); };
+
+document.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT') return;
+  if (e.key === 's' || e.key === 'S') takeSnapshot();
+  if (e.key === 'r' || e.key === 'R') recordSample();
+});
+
+function loadMPD() {
+  stopMPD();
+  const url = URLIN.value;
+  log(`loading ${url}`, 'warn');
+  player = dashjs.MediaPlayer().create();
+  player.updateSettings({
+    streaming: {
+      delay: {
+        liveDelay: 1.5,         // aim for ~1.5s end-to-end latency
+        useSuggestedPresentationDelay: false,
+      },
+      liveCatchup: {
+        enabled: true,
+        minDrift: 0.05,
+        maxDrift: 0.5,
+        playbackRate: { min: -0.5, max: 0.5 },
+      },
+      buffer: {
+        fastSwitchEnabled: true,
+        bufferTimeAtTopQuality:  6,
+        bufferTimeAtTopQualityLongForm: 6,
+        stableBufferTime:        2,
+      },
+      lowLatencyEnabled: true,
+      abr: {
+        ABRStrategy: 'abrLoLP',
+        useDefaultABRRules: true,
+      },
+      retryAttempts: { MPD: 3, MediaSegment: 3 },
+    },
+  });
+  player.initialize(V, url, true);
+  player.on(dashjs.MediaPlayer.events.ERROR, e => log('dash.js error: ' + JSON.stringify(e.error || e), 'err'));
+  player.on(dashjs.MediaPlayer.events.STREAM_INITIALIZED, () => log('stream initialized', 'ok'));
+  player.on(dashjs.MediaPlayer.events.PLAYBACK_STARTED, () => log('playback started', 'ok'));
+}
+
+function stopMPD() {
+  if (player) {
+    try { player.reset(); } catch (e) {}
+    player = null;
+    log('stopped');
+  }
+}
+
+// Refresh live metrics every 250ms.
+setInterval(() => {
+  if (!player) return;
+  try {
+    const dashMetrics = player.getDashMetrics();
+    const dashAdapter = player.getDashAdapter();
+    const currentRep = player.getCurrentRepresentationForType ? player.getCurrentRepresentationForType('video') : null;
+    const liveLatency = player.getCurrentLiveLatency();
+    const target      = player.getTargetLiveDelay ? player.getTargetLiveDelay() : null;
+    const bufLen      = player.getBufferLength ? player.getBufferLength('video') : null;
+    const dropped     = player.getDashMetrics().getCurrentDroppedFrames();
+
+    document.getElementById('m-latency').textContent = liveLatency != null ? liveLatency.toFixed(3) : '—';
+    document.getElementById('m-target').textContent  = target != null ? target.toFixed(3) : '—';
+    document.getElementById('m-curtime').textContent = V.currentTime.toFixed(3);
+    document.getElementById('m-pto').textContent     = currentRep && currentRep.presentationTimeOffset != null ? currentRep.presentationTimeOffset : '—';
+    document.getElementById('m-buf').textContent     = bufLen != null ? bufLen.toFixed(3) : '—';
+    document.getElementById('m-drop').textContent    = dropped && dropped.droppedFrames != null ? dropped.droppedFrames : '—';
+    document.getElementById('m-rate').textContent    = V.playbackRate.toFixed(3);
+  } catch (e) { /* ignore */ }
+}, 250);
+
+function takeSnapshot() {
+  if (V.videoWidth === 0) { log('no video yet', 'warn'); return; }
+  SNAP.width = V.videoWidth;
+  SNAP.height = V.videoHeight;
+  SNAPCTX.drawImage(V, 0, 0);
+  const sysTime = new Date();
+  SNAPMETA.innerHTML = ` &nbsp;sys_time at capture = <b>${formatTime(sysTime)}</b>`;
+  SNAPMETA.dataset.sysTime = sysTime.getTime();
+  return sysTime;
+}
+
+function formatTime(d) {
+  const hh = String(d.getHours()).padStart(2,'0');
+  const mm = String(d.getMinutes()).padStart(2,'0');
+  const ss = String(d.getSeconds()).padStart(2,'0');
+  const ms = String(d.getMilliseconds()).padStart(3,'0');
+  return `${hh}:${mm}:${ss}.${ms}`;
+}
+
+function recordSample() {
+  const sysTime = takeSnapshot();
+  if (!sysTime) return;
+  const liveLatency = player && player.getCurrentLiveLatency ? player.getCurrentLiveLatency() : null;
+  const sample = {
+    id: samples.length + 1,
+    sys_time_iso: sysTime.toISOString(),
+    sys_time_ms: sysTime.getTime(),
+    sys_clock: formatTime(sysTime),
+    video_currentTime: V.currentTime,
+    dashjs_latency_s: liveLatency,
+    observed_video_time: '',     // user fills in by inspecting snapshot canvas
+    latency_s: null,
+  };
+  samples.push(sample);
+  redrawSamples();
+  log(`sample #${sample.id} recorded — now read OBS overlay time from snapshot above and fill in`, 'ok');
+}
+
+function redrawSamples() {
+  SAMPLEBODY.innerHTML = '';
+  for (const s of samples) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${s.id}</td>
+      <td>${s.sys_clock}</td>
+      <td>${s.dashjs_latency_s != null ? s.dashjs_latency_s.toFixed(3) : '—'}</td>
+      <td><input data-id="${s.id}" data-k="observed_video_time" type="text" placeholder="HH:MM:SS.mmm" style="width:110px" value="${s.observed_video_time||''}"></td>
+      <td>${s.latency_s != null ? s.latency_s.toFixed(3) : '—'}</td>
+    `;
+    SAMPLEBODY.appendChild(tr);
+  }
+  SAMPLEBODY.querySelectorAll('input').forEach(inp => {
+    inp.oninput = onEdit;
+    inp.onchange = onEdit;
+  });
+}
+
+function onEdit(e) {
+  const id = parseInt(e.target.dataset.id, 10);
+  const s = samples.find(x => x.id === id);
+  if (!s) return;
+  s[e.target.dataset.k] = e.target.value;
+  // Try to compute latency
+  const t = parseTime(s.observed_video_time);
+  if (t != null) {
+    // Assume the date is the same as the recording date.
+    const sysDate = new Date(s.sys_time_ms);
+    const vidMs = setSameDate(t, sysDate);
+    s.latency_s = (s.sys_time_ms - vidMs) / 1000;
+  } else {
+    s.latency_s = null;
+  }
+  redrawSamples();
+}
+
+// Parses "HH:MM:SS" or "HH:MM:SS.mmm" -> {h, m, s, ms}
+function parseTime(str) {
+  if (!str) return null;
+  const m = str.match(/^(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?$/);
+  if (!m) return null;
+  return { h:+m[1], m:+m[2], s:+m[3], ms:+(m[4] || '0').padEnd(3,'0') };
+}
+function setSameDate(t, base) {
+  const d = new Date(base);
+  d.setHours(t.h, t.m, t.s, t.ms);
+  return d.getTime();
+}
+
+function exportCSV() {
+  const headers = ['id','sys_time_iso','sys_clock','video_currentTime','dashjs_latency_s','observed_video_time','latency_s'];
+  const rows = [headers.join(',')];
+  for (const s of samples) {
+    rows.push(headers.map(h => JSON.stringify(s[h] ?? '')).join(','));
+  }
+  const csv = rows.join('\n');
+  const pre = document.getElementById('csv-out');
+  pre.style.display = 'block';
+  pre.textContent = csv;
+  pre.scrollIntoView({ behavior:'smooth' });
+}
+
+// Allow ?mpd= and ?tag= query params for batch experiments.
+const params = new URLSearchParams(location.search);
+if (params.get('mpd')) URLIN.value = params.get('mpd');
+if (params.get('tag')) document.getElementById('scenario-tag').textContent = ` [scenario: ${params.get('tag')}]`;
+if (params.get('autoload') === '1') loadMPD();
+
+</script>
+</body>
+</html>
